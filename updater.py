@@ -10,9 +10,9 @@ from scipy.ndimage import gaussian_filter,median_filter
 SLOTS={'hrrr':('hrrr',1,18),'hrrr48':('hrrr',6,48),'rrfs':('rrfs',6,84)}   # model, run interval, last hour
 URL={'hrrr':'https://noaa-hrrr-bdp-pds.s3.amazonaws.com/hrrr.{d}/conus/hrrr.t{h:02d}z.wrfprsf{f:02d}.grib2',
      'rrfs':'https://noaa-rrfs-ops-pds.s3.amazonaws.com/rrfs.{d}/{h:02d}/rrfs.t{h:02d}z.prslev.3km.f{f:03d}.conus.grib2'}
-LEV=np.arange(1000,275,-25); I0,I1,J0,J1=1297,1694,477,982; SHAPE=(1059,1799); PAD=20; SIG=4; SKIP=50
+LEV=np.arange(1000,275,-25); I0,I1,J0,J1=1297,1694,477,982; SHAPE=(1059,1799); PAD=20; SIG=4; SKIP=50; VERSION=2
 # field: offset, scale, grid step in 3-km cells
-ENC=dict(refc=(-10,.5,1),snow1=(0,.05,1),snow=(0,.2,1),t2=(-40,.6,2),mslp=(950,.4,4),wpk=(0,.5,2),tpk=(-60,.4,2),rhpk=(0,1,2),ppk=(250,5,2),wdgz=(0,.5,2),dgzd=(0,20,2),dgzrh=(0,1,2),T=(-65,.4,9),RH=(0,1,9),W=(-64,.5,9))
+ENC=dict(refc=(-10,.5,1),snow1=(0,.05,1),snow=(0,.2,1),t2=(-40,.6,2),mslp=(950,.4,4),wpk=(0,.5,2),tpk=(-60,.4,2),rhpk=(0,1,2),ppk=(250,5,2),wdgz=(0,.5,2),dgzd=(0,20,2),dgzrh=(0,1,2),slr=(0,.2,2),op1=(0,.01,2),ops=(0,.1,2),T=(-65,.4,9),RH=(0,1,9),W=(-64,.5,9))
 def get(u,r=None):
     for k in range(5):
         try: return urllib.request.urlopen(urllib.request.Request(u,headers={'Range':'bytes=%s-%s'%r} if r else {}),timeout=60).read()
@@ -32,7 +32,7 @@ def newest(m,step,last):
 def want(v,l,a,m,f):
     k=re.fullmatch(r'(\d+) mb',l)
     if k: return v in('TMP','RH','VVEL','DZDT') and int(k[1]) in LEV
-    if (v,l)==('ASNOW','surface'): return f==0 or a.startswith('0-')
+    if (v,l) in (('ASNOW','surface'),('APCP','surface')): return f==0 or a.startswith('0-')
     if (v,l)==('WEASD','surface'): return m=='hrrr' and f>0 and a.startswith('0-')
     return (v,l) in {('REFC','entire atmosphere'),('MSLMA','mean sea level'),('MSLET','mean sea level'),('PRES','surface'),('TMP','2 m above ground')}
 def hour(a):
@@ -66,9 +66,19 @@ def hour(a):
     if ('WEASD','surface') in F:   # snowfall with almost no liquid behind it (>100:1) is bad data
         bad=(sn>1)&(sn*25.4>100*np.maximum(cut(F['WEASD','surface']),.01))
         if bad.any(): sn=np.where(bad,median_filter(sn,9),sn)
-    R=dict(refc=cut(F['REFC','entire atmosphere']),snow=sn,t2=(cut(F['TMP','2 m above ground'],2)-273.15)*1.8+32,mslp=cut(gaussian_filter(ms,6),4)/100,
+    # Kuchera snow ratio: warmest temperature from the surface to 500 mb
+    t2c=cut(gaussian_filter(F['TMP','2 m above ground'],SIG),2)-273.15
+    aloft=np.where((PP<=ps)&(PP>=500),t,-99).max(0); k_=np.maximum(aloft,t2c)+273.15
+    slr=np.clip(12+np.where(k_>271.16,2,1)*(271.16-k_),0,30)
+    q=F.get(('APCP','surface')); q=np.zeros(ps.shape) if q is None else np.nan_to_num(cut(gaussian_filter(np.nan_to_num(q),2),2))/25.4
+    R=dict(slr=slr,_q=q,_snow=(aloft<=1)&(t2c<=1.7),refc=cut(F['REFC','entire atmosphere']),snow=sn,t2=(cut(F['TMP','2 m above ground'],2)-273.15)*1.8+32,mslp=cut(gaussian_filter(ms,6),4)/100,
       wpk=np.maximum(at(o),0),tpk=at(t),rhpk=at(r),ppk=P[n].astype(float),wdgz=np.where(c,np.maximum(od,0),np.nan),dgzd=np.where(D,dz,0).sum(0),dgzrh=np.where(c>0,np.where(D,r,0).sum(0)/np.maximum(c,1),np.nan))
     return f,R,C
+ramp=lambda x,a,b:np.clip((np.nan_to_num(x)-a)/(b-a),0,1)
+def score(R,hourly):
+    """0-1 chance-of-overperforming score for one hour: all three ingredients must coincide, in falling snow."""
+    d=ramp(R['dgzd']*3.281,2000,6000); w=ramp(R['wdgz'],3,18); k=ramp(R['slr'],10,20)   # DGZ depth ft, lift in DGZ ub/s, ratio
+    return (d*w*k)**(1/3)*ramp(R['dgzrh'],70,85)*(hourly>=.01)*R['_snow']
 def enc(R):
     o={}
     for k,a in R.items():
@@ -79,18 +89,18 @@ def main(slot,runsfile):
     if t is None: sys.exit(f'no complete {slot} run found in the last 30 hours')
     d,h=t.strftime('%Y%m%d'),t.hour; rid=f'{d}-{h:02d}'
     old=next((r for r in runs if r['id']==slot),None)
-    if old and f"{old['date']}-{old['hour']:02d}">=rid: print('CURRENT',slot,rid); return
-    out=os.path.abspath(f'out/{slot}'); os.makedirs(out,exist_ok=True); files=[]; A=[]; B=[]; prev=None; hi=0
+    if old and old.get('v')==VERSION and f"{old['date']}-{old['hour']:02d}">=rid: print('CURRENT',slot,rid); return
+    out=os.path.abspath(f'out/{slot}'); os.makedirs(out,exist_ok=True); files=[]; A=[]; B=[]; prev=None; hi=0; pq=None; tot=0
     def dump(n,L):
         open(f'{out}/{n}.json','w').write('[\n'+',\n'.join(map(json.dumps,L))+'\n]'); files.append({'as':f'data/{slot}/{n}.json','path':f'{out}/{n}.json'})
     with ProcessPoolExecutor(2) as p:
         for f,R,C in p.map(hour,[(m,d,h,f) for f in range(last+1)]):
-            R['snow1']=np.maximum(R['snow']-(R['snow'] if prev is None else prev),0); prev=R['snow']; hi=max(hi,float(np.nanmax(R['wpk'])))
+            R['snow1']=np.maximum(R['snow']-(R['snow'] if prev is None else prev),0); prev=R['snow']; q=R.pop('_q'); R['op1']=score(R,q-(q if pq is None else pq)); R.pop('_snow'); pq=q; tot=tot+R['op1']; R['ops']=tot; hi=max(hi,float(np.nanmax(R['wpk'])))
             A.append(enc(R)); B.append(enc(C))
             if len(A)==4 or f==last: dump(f'm{f//4:02d}',A); A=[]
             if len(B)==12 or f==last: dump(f'p{f//12:02d}',B); B=[]
     assert 1<hi<500,'lift values look wrong'
-    new=dict(id=slot,model=m.upper(),date=d,hour=h,last=last,lev=LEV.tolist(),enc=ENC)
+    new=dict(v=VERSION,id=slot,model=m.upper(),date=d,hour=h,last=last,lev=LEV.tolist(),enc=ENC)
     runs=[r for r in runs if r['id'] in SLOTS and r['id']!=slot]+[new]; runs.sort(key=lambda r:['hrrr','rrfs','hrrr48'].index(r['id']))
     json.dump(runs,open(f'{out}/runs.json','w')); json.dump(runs,open(runsfile,'w')); files.append({'as':'data/runs.json','path':f'{out}/runs.json'})
     print(json.dumps({'run':f'{m.upper()} {rid}Z','files':files}))
