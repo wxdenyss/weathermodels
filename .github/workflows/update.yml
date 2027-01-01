@@ -1,1 +1,51 @@
 
+name: Update weather data and publish site
+on:
+  schedule:
+    - cron: "32 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install eccodes eccodeslib numpy scipy
+      - name: Restore the last model data
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            site/data/runs.json
+            site/data/hrrr
+            site/data/hrrr48
+            site/data/rrfs
+          key: model-data-${{ github.run_id }}
+          restore-keys: model-data-
+      - run: python refresh.py
+      - name: Save the model data
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            site/data/runs.json
+            site/data/hrrr
+            site/data/hrrr48
+            site/data/rrfs
+          key: model-data-${{ github.run_id }}
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v4
